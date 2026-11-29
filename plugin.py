@@ -490,20 +490,29 @@ class Worker:
                 last_slow = now
             if self.fail >= 10:          # connexion perdue et non retablie: on repart de zero
                 emit("recycle", None)
-                return
+                hard_exit()
             late = now - started - RECYCLE_S
             if late >= 0 and (self.prev_code not in ACTIVE or late >= 3 * 3600):
                 emit("log", "Redemarrage preventif du processus Roborock (etat %s)" % STATES.get(self.prev_code, self.prev_code))
                 emit("recycle", None)
-                return
+                hard_exit()
             if rss_mb() > MAX_RSS_MB and self.prev_code not in ACTIVE:
                 emit("recycle", None)
-                return
+                hard_exit()
             live = self.cfg["map_live"]
             if live > 0 and self.prev_code in ACTIVE and time.time() - last_map >= live:
                 await self.guard(self.do_map)
                 last_map = time.time()
             await asyncio.sleep(1)
+
+
+def hard_exit():
+    """Quitte tout de suite: asyncio.run() peut rester bloque a la fermeture des connexions du robot."""
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    os._exit(0)
 
 
 def run_worker():
@@ -625,6 +634,7 @@ class BasePlugin:
         self.stopping = False
         self.fatal = False
         self.recycling = False
+        self.kill_at = 0
         self.restart_at = 0
         self.rooms = []
         self.floors = []
@@ -789,6 +799,11 @@ class BasePlugin:
             t.join(3)
 
     def onHeartbeat(self):
+        if self.recycling and self.kill_at and time.time() >= self.kill_at:
+            self.kill_at = 0                     # securite: le processus ne s'est pas arrete tout seul
+            if self.proc and self.proc.poll() is None:
+                Domoticz.Log("Arret force du processus Roborock")
+                self.proc.kill()
         if self.restart_at and time.time() >= self.restart_at and not self.stopping:
             self.restart_at = 0
             Domoticz.Log("Redemarrage du processus Roborock")
@@ -813,6 +828,7 @@ class BasePlugin:
                     Domoticz.Error("Installation impossible, voir les erreurs ci-dessus. Redemarrer Domoticz apres correction.")
             elif kind == "recycle":
                 self.recycling = True
+                self.kill_at = time.time() + 20
             elif kind == "exit":
                 if not self.stopping and not self.fatal:
                     if self.recycling:
