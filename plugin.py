@@ -515,6 +515,22 @@ def hard_exit():
     os._exit(0)
 
 
+def kill_orphans(script):
+    """Arrete un ancien worker reste actif (Domoticz a plante): il garderait la connexion au cloud."""
+    me = os.getpid()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == me:
+            continue
+        try:
+            with open("/proc/%s/cmdline" % pid, "rb") as f:
+                cmd = f.read().split(b"\0")
+            if b"--worker" in cmd and script.encode() in cmd:
+                os.kill(int(pid), 9)
+                Domoticz.Log("Ancien processus Roborock arrete (pid %s)" % pid)
+        except Exception:
+            pass
+
+
 def run_worker():
     import asyncio
     cfg = json.loads(sys.stdin.readline())
@@ -526,7 +542,9 @@ def run_worker():
                 cmds.put(json.loads(line))
             except Exception:
                 pass
-        stop.set()          # le plugin a ferme le tube: on s'arrete
+        stop.set()          # le plugin a ferme le tube (ou Domoticz a plante): on s'arrete
+        time.sleep(8)       # si la fermeture normale reste bloquee, on quitte quand meme
+        hard_exit()
     threading.Thread(target=stdin_reader, daemon=True).start()
 
     code = 0
@@ -767,6 +785,7 @@ class BasePlugin:
     def start_worker(self):
         home = Parameters["HomeFolder"]
         script = os.path.join(home, "plugin.py")
+        kill_orphans(script)
         env = dict(os.environ, PYTHONUNBUFFERED="1")
         errlog = open(os.path.join(home, "roborock_worker.log"), "w")
         self.proc = subprocess.Popen([self.exe, script, "--worker"], stdin=subprocess.PIPE,
