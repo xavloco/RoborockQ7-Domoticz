@@ -35,12 +35,13 @@ Projet non officiel, sans lien avec Roborock ni Domoticz. Testé sur un seul rob
 Autres points :
 
 - Connexion locale automatique quand le robot répond, sinon par le cloud Roborock.
-- Le dialogue avec le robot tourne dans un processus Python séparé (`plugin.py --worker`) : il se ferme proprement quand Domoticz s'arrête, et il redémarre tout seul en cas de problème ou s'il dépasse 400 Mo de mémoire.
+- Le dialogue avec le robot tourne dans un processus Python séparé (`plugin.py --worker`) : il se ferme proprement quand Domoticz s'arrête, même après un plantage (un ancien processus resté actif est arrêté au démarrage suivant). Il redémarre tout seul toutes les 24 h ou s'il dépasse 150 Mo de mémoire, jamais parce que le robot est injoignable.
 - Le plugin crée son propre environnement Python (dossier `venv`) et y installe python-roborock au premier démarrage.
 - La carte est dessinée avec le trajet (rouge) et la position du robot (vert). Elle est régénérée pendant le nettoyage (toutes les 20 s par défaut), en fin de nettoyage, au changement d'étage et avec « Maj carte ».
 - Protection des commandes : elles sont ignorées si le robot n'est pas connecté, et un refus du robot est journalisé sans bloquer le plugin.
 - Messages déduits de l'état du robot : nettoyage démarré, terminé avec retour à la station, arrivée à la station, pause, vidage du bac, erreur et erreur résolue.
 - Les étapes lentes (historique, consommables, pièces, étages) sont retentées en cas de timeout, un timeout persistant n'est qu'une information dans le journal.
+- Robot éteint, hors Wi-Fi ou injoignable : après environ 3 minutes sans réponse, le plugin le signale (message « Robot injoignable ») et marque les appareils hors ligne (en rouge dans Domoticz). Il se reconnecte ensuite à intervalles croissants (30 s, 1 min, 2 min, 4 min... plafonné à 1 h), sans relancer le processus, et saute les lectures lentes. Quand le robot répond de nouveau, tout reprend tout seul, sans redémarrer Domoticz. Un ordre donné depuis Domoticz déclenche un essai immédiat.
 
 ## Prérequis
 
@@ -108,6 +109,7 @@ Réglages > Matériel, type **Roborock Q7 (local + cloud)**.
 | Image carte (chemin) | `/home/pi/domoticz/www/roborock_map.png` par défaut : adapte-le à ton dossier `www` |
 | Nom du robot | Facultatif, utile s'il y a plusieurs robots sur le compte |
 | Carte en direct pendant le nettoyage | En secondes (20 par défaut, 0 pour désactiver) |
+| Niveau de log du worker | `WARNING` par défaut, `INFO` ou `DEBUG` pour plus de détails dans `roborock_worker.log` |
 
 Clique sur Ajouter, puis ouvre Réglages > Journal : tu dois voir « Connecte a <nom du robot> (local: True) ». Les appareils se créent tout seuls. Si une fonction ne t'intéresse pas, supprime l'appareil à la main dans Domoticz.
 
@@ -140,15 +142,26 @@ Commandes envoyées au robot :
 | Vidange auto | `set_dust_collection_switch_status` |
 | Étage | Changement de carte du robot |
 
-Rafraîchissement : l'état du robot est relu à chaque intervalle. L'historique, les consommables, les pièces et les étages sont relus toutes les 15 minutes.
+Rafraîchissement : l'état du robot est relu à chaque intervalle. L'historique, les consommables, les pièces et les étages sont relus toutes les 15 minutes, et dès que le robot redevient joignable.
 
-Fichiers créés à côté de `plugin.py` : `venv/`, `roborock_user.json` (session), `roborock_login_id.txt`, `roborock_worker.log`. Ne les publie jamais.
+Robot injoignable : après 5 relevés sans réponse (environ 3 minutes), les appareils passent hors ligne. Le plugin retente alors la connexion à 30 s, 1 min, 2 min, 4 min... jusqu'à 1 h entre deux essais, avec une ligne de journal par essai. Dès que le robot répond, les appareils reviennent en ligne.
 
-Mémoire de référence sur Raspberry Pi 3B+ : environ 61 Mo au repos et 72 Mo après un nettoyage avec la carte.
+Fichiers créés à côté de `plugin.py` : `venv/`, `roborock_user.json` (session), `roborock_login_id.txt`, `roborock_worker.log` (1 Mo au maximum, une archive `.1`). Ne les publie jamais : `roborock_user.json` donne accès à ton compte. Si tu mets ton dossier sur GitHub, ajoute-les à `.gitignore` :
+
+```
+roborock_user.json
+roborock_login_id.txt
+roborock_worker.log*
+roborock_map.png
+venv/
+__pycache__/
+```
+
+Mémoire de référence sur Raspberry Pi 3B+ : le processus robot démarre autour de 45 Mo et atteint environ 50 Mo en 24 h, puis il redémarre tout seul. Processeur : moins de 0,5 % d'un cœur au repos.
 
 ## 7. Dépannage
 
-Ouvre Réglages > Journal dans Domoticz. Le détail du processus robot est dans `roborock_worker.log`.
+Ouvre Réglages > Journal dans Domoticz. Le détail du processus robot est dans `roborock_worker.log` (messages datés, niveau réglable dans les paramètres du matériel). Pour voir un seul processus robot : `pgrep -fc "RoborockQ7/plugin.py --worker"` doit afficher `1`.
 
 | Message | Que faire |
 |---------|-----------|
@@ -157,9 +170,14 @@ Ouvre Réglages > Journal dans Domoticz. Le détail du processus robot est dans 
 | Session expiree | Supprime `roborock_user.json`, écris `demander` et recommence |
 | python-roborock trop ancien / Echec pip | Lance l'installation manuelle (étape 2) et vérifie Python 3.11 ou plus |
 | `-10007 invalid status` au changement d'étage | Le robot doit être arrêté, sur sa base et localisé sur sa carte |
-| Command timed out / robot injoignable | Robot en veille ou Wi-Fi faible. Le plugin retente tout seul. Vérifie le Wi-Fi à l'endroit de la base |
-| Robot non connecte, commande ignoree | Le processus robot n'est pas connecté : attends sa reconnexion (nouvel essai toutes les 60 s) |
-| Processus Roborock arrete | Voir `roborock_worker.log` |
+| Command timed out | Robot en veille ou Wi-Fi faible. Le plugin retente tout seul. Vérifie le Wi-Fi à l'endroit de la base |
+| Evenement : Robot injoignable | Plus de réponse depuis environ 3 minutes (robot éteint, hors Wi-Fi ou box coupée). Les appareils passent en rouge, le plugin retente à 30 s, 1 min, 2 min... jusqu'à 1 h, et reprend seul quand le robot répond |
+| Robot toujours injoignable (essai N), prochain essai dans ... | Normal tant que le robot ne répond pas. Rallume le robot ou vérifie son Wi-Fi, ou donne un ordre dans Domoticz pour forcer un essai immédiat |
+| Connexion au cloud Roborock impossible | Internet ou le cloud Roborock ne répond pas. Le plugin retente avec un délai croissant |
+| Ancien processus Roborock arrete (pid ...) | Normal après un plantage de Domoticz : un processus resté actif a été arrêté avant d'en lancer un nouveau |
+| Arret force du processus Roborock | Le processus ne s'est pas arrêté seul dans les 20 s, il a été arrêté de force puis relancé |
+| Robot non connecte, commande ignoree | Le processus robot n'est pas connecté : attends sa reconnexion (voir « Robot toujours injoignable ») |
+| Processus Roborock arrete, nouvel essai dans 60 s | Le processus s'est arrêté de lui-même. Voir `roborock_worker.log` |
 | Rien dans la liste des types de matériel | Redémarre Domoticz et vérifie que les plugins Python sont activés |
 
 ## Limites connues
@@ -171,8 +189,9 @@ Ouvre Réglages > Journal dans Domoticz. Le détail du processus robot est dans 
 - Le sélecteur « Pièces » concerne l'étage actif. Pour une autre pièce, change d'abord d'étage.
 - Le changement d'étage n'est accepté que robot arrêté, sur sa base.
 - Les noms de pièces et d'étages sont relus toutes les 15 minutes.
+- Quand le robot est injoignable, les appareils gardent leur dernière valeur (marquée hors ligne) : ils ne sont pas remis à zéro.
+- Ce plugin ne corrige pas un éventuel plantage de Domoticz lui-même.
 
 
 ## Licence
 GNU General Public License v3.0, voir LICENSE.
-
