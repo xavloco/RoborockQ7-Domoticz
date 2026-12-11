@@ -1,5 +1,5 @@
 """
-<plugin key="RoborockQ7" name="Roborock Q7 (local + cloud)" author="Xavier" version="3.0.0">
+<plugin key="RoborockQ7" name="Roborock Q7 (local + cloud)" author="Xavier" version="3.1.0">
     <description>
         <h2>Roborock Q7 / Q7 Max</h2>
         Pilotage via python-roborock (connexion locale automatique quand le robot repond).<br/>
@@ -13,6 +13,7 @@
         <param field="Mode2" label="Image carte (chemin)" width="400px" default="/home/pi/domoticz/www/roborock_map.png"/>
         <param field="Mode3" label="Nom du robot (optionnel)" width="250px" default=""/>
         <param field="Mode5" label="Carte en direct pendant le nettoyage (s, 0 = non)" width="60px" default="20"/>
+        <param field="Mode6" label="Niveau de log du worker (WARNING, INFO, DEBUG)" width="100px" default="WARNING"/>
     </params>
 </plugin>
 """
@@ -122,9 +123,27 @@ class FatalError(Exception):
     """Erreur de configuration: inutile de redemarrer automatiquement."""
 
 
+BACKOFF_MIN = 30             # robot injoignable : reconnexion apres 30 s, puis 1 min, 2 min... (x2)
+BACKOFF_MAX = 3600           # ... plafonne a 1 h
+
+
+def fmt_delay(s):
+    s = int(s)
+    if s >= 3600:
+        return "%d h" % (s // 3600)
+    return "%d min" % (s // 60) if s >= 60 else "%d s" % s
+
+
 def emit(kind, data):
     sys.stdout.write(json.dumps({"k": kind, "d": data}) + "\n")
     sys.stdout.flush()
+    if kind in ("log", "err", "event", "fatal"):      # trace aussi dans roborock_worker.log (stderr, avec l'heure)
+        try:
+            import logging
+            logging.getLogger("worker").log(logging.ERROR if kind in ("err", "fatal") else logging.INFO,
+                                            "%s: %s", kind, data)
+        except Exception:
+            pass
 
 
 def _xy(p):
@@ -202,6 +221,11 @@ class Worker:
         self.prev_code = -1
         self.prev_err = 0
         self.fail = 0
+        self.down = False            # robot injoignable: on ne le sollicite plus qu'avec un delai croissant
+        self.delay = BACKOFF_MIN
+        self.next_try = 0.0
+        self.retry_n = 0
+        self.slow_done = False
         self.diag_done = False
         self.map_logged = False
 
@@ -255,7 +279,44 @@ class Worker:
             emit("err", "Session non enregistree (%s): un nouveau code sera demande" % e)
         return user_data, False
 
-    async def connect(self):
+    async def close_manager(self):
+        """Ferme l'ancienne connexion (cloud / MQTT) sans jamais rester bloque."""
+        import asyncio
+        m, self.manager = self.manager, None
+        if m is None:
+            return
+        for name in ("close", "aclose"):
+            fn = getattr(m, name, None)
+            if fn is None:
+                continue
+            try:
+                r = fn()
+                if asyncio.iscoroutine(r):
+                    await asyncio.wait_for(r, 10)
+            except Exception:
+                pass
+            break
+
+    async def connect_retry(self):
+        """Premiere connexion: si le cloud ne repond pas (Internet coupe), on reessaie avec un delai
+        croissant au lieu de quitter le processus."""
+        import asyncio
+        delay = BACKOFF_MIN
+        while not self.stop.is_set():
+            try:
+                await asyncio.wait_for(self.connect(), 120)
+                return
+            except FatalError:
+                raise
+            except Exception as e:
+                emit("log", "Connexion au cloud Roborock impossible (%s), nouvel essai dans %s" % (str(e)[:150], fmt_delay(delay)))
+                for _ in range(int(delay)):
+                    if self.stop.is_set():
+                        return
+                    await asyncio.sleep(1)
+                delay = min(delay * 2, BACKOFF_MAX)
+
+    async def connect(self, quiet=False):
         from roborock.devices.device_manager import create_device_manager, UserParams
         user_data, _ = await self.get_user_data()
         try:
@@ -274,7 +335,8 @@ class Worker:
             if wanted and d.name.lower() == wanted:
                 dev = d
         self.v1 = dev.v1_properties
-        emit("log", "Connecte a %s (local: %s)" % (dev.name, getattr(dev, "is_local_connected", "?")))
+        if not quiet:
+            emit("log", "Connecte a %s (local: %s)" % (dev.name, getattr(dev, "is_local_connected", "?")))
 
     async def guard(self, fn, *a):
         try:
@@ -352,17 +414,56 @@ class Worker:
 
     async def fast_poll(self):
         """Lecture du statut. Un timeout isole est ignore; apres 5 echecs de suite (environ 3 min),
-        le robot est declare injoignable (message unique), puis de nouveau joignable."""
+        le robot est declare injoignable (message unique) et on passe en reconnexion espacee."""
         if await self.step("statut", self.fast_refresh, tries=2, quiet=True):
-            if self.fail >= 5:
-                emit("event", "Robot de nouveau joignable")
+            if self.fail >= 5 or self.down:
+                await self.recovered()
             self.fail = 0
         else:
             self.fail += 1
             if self.fail == 5:
-                emit("event", "Robot injoignable (pas de reponse depuis plusieurs minutes)")
-            elif self.fail == 10:
-                emit("log", "Toujours pas de reponse du robot, reconnexion complete")
+                self.go_down()
+
+    def go_down(self):
+        self.down = True
+        self.delay = BACKOFF_MIN
+        self.retry_n = 0
+        self.next_try = time.time() + self.delay
+        emit("event", "Robot injoignable (pas de reponse depuis plusieurs minutes)")
+        emit("online", False)
+        emit("log", "Robot injoignable: reconnexion dans %s, puis delai double jusqu'a %s (le processus n'est pas relance)"
+             % (fmt_delay(self.delay), fmt_delay(BACKOFF_MAX)))
+
+    async def recovered(self):
+        was_down = self.down
+        self.down = False
+        self.fail = 0
+        self.delay = BACKOFF_MIN
+        self.retry_n = 0
+        emit("event", "Robot de nouveau joignable")
+        emit("online", True)
+        if was_down:
+            await self.guard(self.slow_refresh)
+            self.slow_done = True
+
+    async def retry_down(self):
+        """Robot injoignable: nouvelle connexion dans ce meme processus, avec un delai qui double."""
+        import asyncio
+        self.retry_n += 1
+        ok, err = False, ""
+        try:
+            await self.close_manager()
+            await asyncio.wait_for(self.connect(quiet=True), 90)
+            ok = await self.step("statut", self.fast_refresh, tries=1, quiet=True)
+        except Exception as e:
+            err = str(e)[:120]
+        if ok:
+            await self.recovered()
+            return
+        self.delay = min(self.delay * 2, BACKOFF_MAX)
+        self.next_try = time.time() + self.delay
+        emit("log", "Robot toujours injoignable (essai %d%s), prochain essai dans %s"
+             % (self.retry_n, (": " + err) if err else "", fmt_delay(self.delay)))
 
     async def slow_refresh(self):
         from datetime import datetime
@@ -465,12 +566,17 @@ class Worker:
 
     async def main(self):
         import asyncio
-        await self.connect()
-        await self.guard(self.slow_refresh)
+        await self.connect_retry()
+        if self.stop.is_set():
+            return
         await self.fast_poll()
-        if not os.path.exists(self.cfg["map"]):
-            await self.guard(self.do_map)
-        last_fast = last_slow = last_map = started = time.time()
+        last_slow = 0.0
+        if self.fail == 0:                       # robot joignable: etapes lentes et carte
+            await self.guard(self.slow_refresh)
+            last_slow = time.time()
+            if not os.path.exists(self.cfg["map"]):
+                await self.guard(self.do_map)
+        last_fast = last_map = started = time.time()
         while not self.stop.is_set():
             try:
                 item = self.cmds.get_nowait()
@@ -481,29 +587,39 @@ class Worker:
                     await self.handle(item)
                 except Exception as e:
                     emit("err", "Commande: %s" % e)
+                if self.down:                    # une action de l'utilisateur: on retente tout de suite
+                    self.next_try = 0.0
             now = time.time()
-            if now - last_fast >= self.cfg["interval"]:
+            if self.down:
+                if now >= self.next_try:
+                    await self.retry_down()
+                    last_fast = time.time()
+            elif now - last_fast >= self.cfg["interval"]:
                 await self.fast_poll()
                 last_fast = now
-            if now - last_slow >= 900:
+            if self.slow_done:                   # etapes lentes deja refaites a la reprise
+                self.slow_done = False
+                last_slow = time.time()
+            if not self.down and self.fail == 0 and now - last_slow >= 900:
                 await self.guard(self.slow_refresh)
                 last_slow = now
-            if self.fail >= 10:          # connexion perdue et non retablie: on repart de zero
-                emit("recycle", None)
-                hard_exit()
+            # redemarrage du processus: seulement derive memoire ou 24 h, jamais a cause du robot injoignable
+            idle = self.down or self.prev_code not in ACTIVE
             late = now - started - RECYCLE_S
-            if late >= 0 and (self.prev_code not in ACTIVE or late >= 3 * 3600):
-                emit("log", "Redemarrage preventif du processus Roborock (etat %s)" % STATES.get(self.prev_code, self.prev_code))
+            if late >= 0 and (idle or late >= 3 * 3600):
+                emit("log", "Redemarrage preventif du processus Roborock (24 h, etat %s)" % STATES.get(self.prev_code, self.prev_code))
                 emit("recycle", None)
                 hard_exit()
-            if rss_mb() > MAX_RSS_MB and self.prev_code not in ACTIVE:
+            if rss_mb() > MAX_RSS_MB and idle:
+                emit("log", "Redemarrage du processus Roborock (memoire %d Mo)" % rss_mb())
                 emit("recycle", None)
                 hard_exit()
             live = self.cfg["map_live"]
-            if live > 0 and self.prev_code in ACTIVE and time.time() - last_map >= live:
+            if live > 0 and not self.down and self.prev_code in ACTIVE and time.time() - last_map >= live:
                 await self.guard(self.do_map)
                 last_map = time.time()
             await asyncio.sleep(1)
+        hard_exit()                              # arret demande: ne pas attendre la fermeture des connexions
 
 
 def hard_exit():
@@ -534,6 +650,10 @@ def kill_orphans(script):
 def run_worker():
     import asyncio
     cfg = json.loads(sys.stdin.readline())
+    import logging
+    level = getattr(logging, str(cfg.get("log_level") or "WARNING").strip().upper(), logging.WARNING)
+    logging.basicConfig(stream=sys.stderr, level=level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("worker").setLevel(logging.INFO)      # les messages du plugin sont toujours traces
     cmds, stop = queue.Queue(), threading.Event()
 
     def stdin_reader():
@@ -654,6 +774,8 @@ class BasePlugin:
         self.recycling = False
         self.kill_at = 0
         self.restart_at = 0
+        self.errlog = None
+        self.offline = False
         self.rooms = []
         self.floors = []
         self.room_key = ""
@@ -754,6 +876,7 @@ class BasePlugin:
         self.cfg = {"user": Parameters["Username"], "interval": interval, "map_live": map_live,
                     "map": Parameters["Mode2"], "name": Parameters["Mode3"],
                     "code": Parameters["Mode4"],
+                    "log_level": Parameters.get("Mode6") or "WARNING",
                     "cache": os.path.join(home, "roborock_user.json"),
                     "idfile": os.path.join(home, "roborock_login_id.txt")}
         self.write_map_page()
@@ -785,17 +908,63 @@ class BasePlugin:
     def start_worker(self):
         home = Parameters["HomeFolder"]
         script = os.path.join(home, "plugin.py")
+        self.reap()
         kill_orphans(script)
         env = dict(os.environ, PYTHONUNBUFFERED="1")
-        errlog = open(os.path.join(home, "roborock_worker.log"), "w")
+        logpath = os.path.join(home, "roborock_worker.log")
+        try:
+            if os.path.getsize(logpath) > 1024 * 1024:       # rotation simple: 1 Mo, une archive
+                os.replace(logpath, logpath + ".1")
+        except OSError:
+            pass
+        self.errlog = open(logpath, "a")
         self.proc = subprocess.Popen([self.exe, script, "--worker"], stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=errlog, text=True,
+                                     stdout=subprocess.PIPE, stderr=self.errlog, text=True,
                                      bufsize=1, env=env)
         self.proc.stdin.write(json.dumps(self.cfg) + "\n")
         self.proc.stdin.flush()
         t = threading.Thread(target=reader, args=(self.proc, self.out_q), daemon=True)
         t.start()
         self.threads.append(t)
+
+    def reap(self):
+        """N'avance que lorsque l'ancien worker est vraiment termine (evite zombies et doublons)."""
+        p, self.proc = self.proc, None
+        if p is not None:
+            if p.poll() is None:
+                try:
+                    p.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    p.wait(5)
+                except Exception:
+                    p.kill()
+                    try:
+                        p.wait(5)
+                    except Exception:
+                        pass
+            for f in (p.stdin, p.stdout):
+                try:
+                    f.close()
+                except Exception:
+                    pass
+        if self.errlog is not None:
+            try:
+                self.errlog.close()
+            except Exception:
+                pass
+            self.errlog = None
+
+    def set_offline(self, off):
+        """Marque les appareils hors ligne (icone rouge dans Domoticz) quand le robot est injoignable."""
+        self.offline = off
+        for u in list(Devices):
+            try:
+                d = Devices[u]
+                d.Update(nValue=d.nValue, sValue=d.sValue, TimedOut=1 if off else 0)
+            except Exception:
+                pass
 
     def onStop(self):
         self.stopping = True
@@ -816,6 +985,11 @@ class BasePlugin:
                 self.proc.kill()
         for t in self.threads:
             t.join(3)
+        if self.errlog is not None:
+            try:
+                self.errlog.close()
+            except Exception:
+                pass
 
     def onHeartbeat(self):
         if self.recycling and self.kill_at and time.time() >= self.kill_at:
@@ -845,6 +1019,8 @@ class BasePlugin:
                     self.start_worker()
                 else:
                     Domoticz.Error("Installation impossible, voir les erreurs ci-dessus. Redemarrer Domoticz apres correction.")
+            elif kind == "online":
+                self.set_offline(not d)
             elif kind == "recycle":
                 self.recycling = True
                 self.kill_at = time.time() + 20
